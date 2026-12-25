@@ -1,22 +1,23 @@
-# FF Management
+# Feature Flags
 
-A small feature flag service. A FastAPI backend stores flags, and a React dashboard manages them. Other services ask the API whether a flag is on.
+A small feature flag service. People manage flags in a React dashboard, and other services ask a FastAPI backend whether a flag is on.
 
-- [Architecture](docs/ARCHITECTURE.md): how the code is split
-- [Design decisions](docs/DECISIONS.md): why it's built this way, and what changes for production
+- [Usage guide](docs/USAGE.md): the dashboard, and calling the API from a service, Bruno or Postman
+- [Architecture](docs/ARCHITECTURE.md)
+- [Assumptions and design decisions](docs/DECISIONS.md)
 
 ## Run
 
-Requirements: [uv](https://docs.astral.sh/uv/) and Node.js 20+.
+You need [uv](https://docs.astral.sh/uv/) and Node.js 20.19+ or 22.12+.
 
-**Backend** (http://127.0.0.1:8000, API docs at `/docs`):
+**Backend**, on http://127.0.0.1:8000:
 
 ```
 cd backend
 uv run uvicorn app.main:app --reload
 ```
 
-**Frontend** (http://localhost:5173), in a second terminal:
+**Frontend**, in a second terminal, on http://localhost:5173:
 
 ```
 cd frontend
@@ -24,56 +25,38 @@ npm install
 npm run dev
 ```
 
-To point the frontend at another API address, set `VITE_API_URL`.
+Data lives in memory, so restarting the backend clears all flags and the audit log.
 
-**Tests:**
+## Tests
 
 ```
 cd backend
-uv run python -m pytest
+uv run python -m pytest                    # all 76 tests
+uv run python -m pytest tests/unit         # services and storage, no HTTP
+uv run python -m pytest tests/integration  # HTTP requests through the whole app, no server or database
+uv run python -m pytest tests/e2e          # a real server and real HTTP calls
 ```
 
-> Data lives in memory. Restarting the backend (including `--reload` after a code change) clears all flags and the audit log.
+## Linters
 
-## Main flow
+```
+cd backend
+uvx ruff check app tests
+uvx ruff format --check --line-length 100 app tests
+uvx --with pydantic --with pydantic-settings --with fastapi mypy --python-executable .venv/bin/python app
 
-1. **Create a flag** with a key. For each environment (`dev`, `staging`, `prod`), set on/off and an optional list of tenant IDs.
-2. **Change a flag.** `PUT /flags/{key}/environments/{env}` with `{"enabled": true, "tenants": []}`.
-   - Empty `tenants`: the switch applies to everyone in that environment.
-   - `tenants: ["123", "456"]`: the switch applies only to those tenants.
-3. **Other services check a flag.** `GET /flags/{key}/evaluate?env=prod&tenant_id=123` returns `true` or `false`.
-   - If the tenant has its own setting, that wins.
-   - Otherwise the environment-wide setting is used.
-4. **Every change is logged.** `GET /audit` lists recent actions, newest first, with the user from the `X-User-Name` header.
+cd ../frontend
+npm run lint
+```
 
-## API
+## Environment variables
 
-| Method | Path | Purpose |
+All are optional.
+
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| POST | `/flags` | Create a flag |
-| GET | `/flags?search=&env=&tenant_id=` | List flags, with optional filters |
-| GET | `/flags/{key}/evaluate?env=&tenant_id=` | Check if a flag is on (`true`/`false`) |
-| PUT | `/flags/{key}/environments/{env}` | Set on/off for everyone or for given tenants |
-| DELETE | `/flags/{key}` | Delete a flag |
-| DELETE | `/flags/{key}/environments/{env}/tenants/{tenant_id}` | Remove one tenant's setting |
-| GET | `/audit` | Recent actions |
-
-Example, creating a flag:
-
-```
-curl -X POST http://127.0.0.1:8000/flags \
-  -H 'Content-Type: application/json' -H 'X-User-Name: alex' \
-  -d '{"key": "new-checkout", "environments": {"dev": {"enabled": true, "tenants": ["acme"]}}}'
-```
-
-Example, checking a flag:
-
-```
-curl 'http://127.0.0.1:8000/flags/new-checkout/evaluate?env=dev&tenant_id=acme'
-```
-
-## Limits
-
-- **No authentication.** `X-User-Name` is trusted as sent. It only labels audit entries, so keep this on your own machine.
-- **No persistence.** All data is lost on restart.
-- **Single process only.** Each worker would keep its own copy of the data.
+| `FF_CORS_ORIGIN_REGEX` | any `localhost` / `127.0.0.1` port | Which browser addresses may call the backend |
+| `FF_DEFAULT_ACTOR` | `demo-user` | Name in the audit log when `X-User-Name` is missing |
+| `FF_AUDIT_MAX_ENTRIES` | `1000` | How many audit entries are kept |
+| `FF_LOG_LEVEL` | `INFO` | `DEBUG` also logs every evaluation |
+| `VITE_API_URL` | `http://127.0.0.1:8000` | Backend address used by the dashboard |

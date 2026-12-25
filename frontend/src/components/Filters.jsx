@@ -1,32 +1,47 @@
-import { ENVIRONMENTS } from '../constants'
+import { Button, MenuItem, Stack, TextField } from '@mui/material'
+import { ENVIRONMENTS, tenantIdError } from '../constants'
 
 export function Filters({ filters, onChange, onAdd }) {
-  const update = (name) => (event) => onChange({ ...filters, [name]: event.target.value })
+  const set = (name) => (event) => onChange({ ...filters, [name]: event.target.value })
+  const tenantError = filters.tenant ? tenantIdError(filters.tenant) : ''
 
   return (
-    <div className="filters">
-      <input
+    <Stack direction={{ xs: 'column', md: 'row' }} spacing={1.5} sx={{ mb: 2 }}>
+      <TextField
+        size="small"
         type="search"
-        aria-label="Search flags"
-        placeholder="Search by key"
+        label="Search by key"
         value={filters.search}
-        onChange={update('search')}
+        onChange={set('search')}
+        sx={{ flex: 2 }}
       />
-      <select aria-label="Environment filter" value={filters.env} onChange={update('env')}>
-        <option value="">All environments</option>
+      <TextField
+        size="small"
+        select
+        label="Environment"
+        value={filters.env}
+        onChange={set('env')}
+        sx={{ minWidth: 170 }}
+      >
+        <MenuItem value="">All environments</MenuItem>
         {ENVIRONMENTS.map((env) => (
-          <option key={env}>{env}</option>
+          <MenuItem key={env} value={env}>
+            {env}
+          </MenuItem>
         ))}
-      </select>
-      <input
-        aria-label="Tenant filter"
-        placeholder="Tenant ID"
+      </TextField>
+      <TextField
+        size="small"
+        label="Tenant ID"
         value={filters.tenant}
-        onChange={update('tenant')}
+        onChange={set('tenant')}
+        error={Boolean(tenantError)}
+        helperText={tenantError || ' '}
+        sx={{ flex: 1 }}
       />
-      <button className="primary" onClick={onAdd}>
+      <Button variant="contained" onClick={onAdd} sx={{ flexShrink: 0, alignSelf: 'flex-start' }}>
         Add flag
-      </button>
-    </div>
+      </Button>
+    </Stack>
   )
 }

@@ -1,59 +1,92 @@
+import {
+  Button,
+  Chip,
+  Stack,
+  Switch,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  Typography,
+} from '@mui/material'
 import { ENVIRONMENTS } from '../constants'
-import { Toggle } from './Toggle'
 
-export function FlagTable({ flags, onToggle, onRemoveTenant, onEdit, onDelete }) {
-  // Show only the environments the backend returned (the env filter narrows them).
+// Rows are flags; each environment column shows the everyone switch and tenant override chips.
+export function FlagTable({ flags, busy, onToggle, onRemoveTenant, onEdit, onDelete }) {
+  // The env filter narrows the backend response, so show only the environments it returned.
   const environments = ENVIRONMENTS.filter((env) => env in flags[0].environments)
 
   return (
-    <div className="table-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>Flag</th>
+    // Fills the rest of the panel and scrolls vertically; the header stays visible.
+    <TableContainer sx={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+      <Table size="small" stickyHeader>
+        <TableHead>
+          <TableRow>
+            <TableCell>Flag</TableCell>
             {environments.map((env) => (
-              <th key={env}>{env}</th>
+              <TableCell key={env}>{env}</TableCell>
             ))}
-            <th />
-          </tr>
-        </thead>
-        <tbody>
+            <TableCell align="right" />
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {flags.map((flag) => (
-            <tr key={flag.key}>
-              <td>
-                <code>{flag.key}</code>
-              </td>
-              {environments.map((env) => (
-                <td key={env}>
-                  <div className="everyone">
-                    <Toggle
-                      label={`${flag.key} in ${env} for everyone`}
-                      checked={flag.environments[env].enabled}
-                      onChange={(enabled) => onToggle(flag.key, env, enabled)}
-                    />
-                    <small>Everyone: {flag.environments[env].enabled ? 'on' : 'off'}</small>
-                  </div>
-                  {Object.entries(flag.environments[env].tenant_overrides).map(([tenant, on]) => (
-                    <span className={on ? 'chip on' : 'chip'} key={tenant}>
-                      {tenant}: {on ? 'on' : 'off'}
-                      <button
-                        aria-label={`Remove ${tenant} from ${flag.key} in ${env}`}
-                        onClick={() => onRemoveTenant(flag.key, env, tenant)}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </td>
-              ))}
-              <td className="row-actions">
-                <button onClick={() => onEdit(flag.key)}>Edit</button>
-                <button onClick={() => onDelete(flag.key)}>Delete</button>
-              </td>
-            </tr>
+            <TableRow key={flag.key} hover>
+              <TableCell sx={{ verticalAlign: 'top', maxWidth: 260, overflowWrap: 'anywhere' }}>
+                <Typography variant="body2" component="code" sx={{ fontWeight: 600 }}>
+                  {flag.key}
+                </Typography>
+              </TableCell>
+
+              {environments.map((env) => {
+                const { enabled, tenant_overrides: overrides } = flag.environments[env]
+                return (
+                  <TableCell key={env} sx={{ verticalAlign: 'top' }}>
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      <Switch
+                        size="small"
+                        checked={enabled}
+                        disabled={busy}
+                        onChange={(e) => onToggle(flag, env, e.target.checked)}
+                        slotProps={{ input: { 'aria-label': `${flag.key} in ${env} for everyone` } }}
+                      />
+                      <Typography variant="body2" color="text.secondary">
+                        Everyone: {enabled ? 'on' : 'off'}
+                      </Typography>
+                    </Stack>
+                    {Object.keys(overrides).length > 0 && (
+                      <Stack direction="row" spacing={0.5} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
+                        {Object.entries(overrides).map(([tenant, on]) => (
+                          <Chip
+                            key={tenant}
+                            size="small"
+                            variant="outlined"
+                            color={on ? 'success' : 'default'}
+                            label={`${tenant}: ${on ? 'on' : 'off'}`}
+                            onDelete={busy ? undefined : () => onRemoveTenant(flag, env, tenant)}
+                            title={`Remove the ${tenant} override`}
+                          />
+                        ))}
+                      </Stack>
+                    )}
+                  </TableCell>
+                )
+              })}
+
+              <TableCell align="right" sx={{ whiteSpace: 'nowrap', verticalAlign: 'top' }}>
+                <Button size="small" disabled={busy} onClick={() => onEdit(flag)}>
+                  Edit
+                </Button>
+                <Button size="small" color="error" disabled={busy} onClick={() => onDelete(flag)}>
+                  Delete
+                </Button>
+              </TableCell>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
-    </div>
+        </TableBody>
+      </Table>
+    </TableContainer>
   )
 }

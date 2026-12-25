@@ -1,62 +1,105 @@
 import { useState } from 'react'
-import { ENVIRONMENTS, toList } from '../constants'
-import { Modal } from './Modal'
-import { Toggle } from './Toggle'
+import { FormControlLabel, Stack, Switch, TextField, Typography } from '@mui/material'
+import {
+  ENVIRONMENTS,
+  MAX_NAME_LENGTH,
+  PROD,
+  flagKeyError,
+  prodConfirmTitle,
+  tenantListError,
+  toList,
+} from '../constants'
+import { FormDialog } from './FormDialog'
 
-const EMPTY = { enabled: false, tenants: '' }
+const EMPTY_ENV = { enabled: false, tenants: '' }
 
-export function AddFlagModal({ onCreate, onClose }) {
+export function AddFlagModal({ busy, onCreate, onClose }) {
   const [key, setKey] = useState('')
-  const [environments, setEnvironments] = useState({ dev: EMPTY, staging: EMPTY, prod: EMPTY })
+  const [environments, setEnvironments] = useState({
+    dev: EMPTY_ENV,
+    staging: EMPTY_ENV,
+    prod: EMPTY_ENV,
+  })
 
-  const change = (env, field, value) =>
-    setEnvironments({ ...environments, [env]: { ...environments[env], [field]: value } })
+  const updateEnv = (env, patch) =>
+    setEnvironments((prev) => ({ ...prev, [env]: { ...prev[env], ...patch } }))
+
+  const keyError = flagKeyError(key)
+  const tenantErrors = Object.fromEntries(
+    ENVIRONMENTS.map((env) => [env, tenantListError(toList(environments[env].tenants))]),
+  )
+  const invalid = Boolean(keyError || Object.values(tenantErrors).some(Boolean))
+  const prodTenants = toList(environments[PROD].tenants)
+  const prodOn = environments[PROD].enabled
 
   function submit() {
-    const flag = { key, environments: {} }
-    for (const env of ENVIRONMENTS) {
-      const { enabled, tenants } = environments[env]
-      flag.environments[env] = { enabled, tenants: toList(tenants) }
+    const body = {
+      key,
+      environments: Object.fromEntries(
+        ENVIRONMENTS.map((env) => [
+          env,
+          { enabled: environments[env].enabled, tenants: toList(environments[env].tenants) },
+        ]),
+      ),
     }
-    return onCreate(flag)
+    return onCreate(body)
   }
 
   return (
-    <Modal title="Add flag" submitLabel="Create flag" onSubmit={submit} onClose={onClose}>
-      <label>
-        Key
-        <input
-          required
-          autoFocus
-          placeholder="new-checkout"
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-        />
-      </label>
+    <FormDialog
+      title="Add flag"
+      submitLabel="Create flag"
+      busy={busy}
+      invalid={invalid}
+      onSubmit={submit}
+      onClose={onClose}
+      confirm={
+        prodOn
+          ? {
+              title: prodConfirmTitle(key || 'this flag', true, prodTenants),
+              message: 'The new flag starts ON in prod, so this takes effect right away.',
+              confirmLabel: 'Create and change prod',
+              color: 'warning',
+            }
+          : null
+      }
+    >
+      <TextField
+        label="Key"
+        autoFocus
+        required
+        value={key}
+        onChange={(e) => setKey(e.target.value)}
+        error={Boolean(key && keyError)}
+        helperText={key && keyError ? keyError : 'For example: new-checkout'}
+        slotProps={{ htmlInput: { maxLength: MAX_NAME_LENGTH, spellCheck: false } }}
+      />
 
-      <fieldset>
-        <legend>Status per environment</legend>
-        {ENVIRONMENTS.map((env) => (
-          <div className="env-row" key={env}>
-            <span>{env}</span>
-            <Toggle
-              label={`Enable in ${env}`}
-              checked={environments[env].enabled}
-              onChange={(enabled) => change(env, 'enabled', enabled)}
-            />
-            <input
-              aria-label={`Tenant IDs for ${env}`}
-              placeholder="Tenant IDs (optional)"
-              value={environments[env].tenants}
-              onChange={(e) => change(env, 'tenants', e.target.value)}
-            />
-          </div>
-        ))}
-        <small>
-          No tenant IDs: the switch is for everyone. With tenant IDs (comma separated): the switch is
-          only for them.
-        </small>
-      </fieldset>
-    </Modal>
+      <Typography variant="subtitle2">Starting state per environment</Typography>
+      {ENVIRONMENTS.map((env) => (
+        <Stack key={env} direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
+          <FormControlLabel
+            sx={{ minWidth: 130, mt: 0.5 }}
+            label={env}
+            control={
+              <Switch
+                checked={environments[env].enabled}
+                onChange={(e) => updateEnv(env, { enabled: e.target.checked })}
+              />
+            }
+          />
+          <TextField
+            size="small"
+            fullWidth
+            label={`Tenant IDs for ${env}`}
+            placeholder="acme, globex"
+            value={environments[env].tenants}
+            onChange={(e) => updateEnv(env, { tenants: e.target.value })}
+            error={Boolean(tenantErrors[env])}
+            helperText={tenantErrors[env] || 'Empty: applies to everyone. Listed: only them.'}
+          />
+        </Stack>
+      ))}
+    </FormDialog>
   )
 }

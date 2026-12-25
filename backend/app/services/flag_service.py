@@ -1,82 +1,136 @@
-"""The business rules."""
+"""Flag business rules: create, change, delete, and evaluate flags.
 
-from app.domain.errors import ConflictError, NotFoundError
-from app.domain.models import Environment, EnvironmentState, Flag, Status
-from app.domain.repositories import AuditRepository, FlagRepository
-from app.services.audit import audited
+Writes use copy-on-write. Each change builds a new Flag and saves it, so readers (the evaluate
+path) never take a lock and never see a half-applied change. ``@audited`` runs each write and its
+audit entry under ``write_lock``, so two writes can't interleave and lose an update. With a
+database, this lock becomes a transaction plus a unique constraint or row lock.
+
+Logs never contain the user's name (personal data, and free text). The audit log has it.
+"""
+
+import logging
+import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+from app.errors import ConflictError, NotFoundError
+from app.models import AuditAction, Environment, EnvironmentState, Flag
+from app.repository import FlagRepository
+from app.services.audit_service import AuditDetails, AuditService, audited
+
+logger = logging.getLogger(__name__)
 
 
-def apply_status(state: EnvironmentState, enabled: bool, tenants: list[str]) -> None:
-    if tenants:  # only these tenants
-        for tenant in tenants:
-            state.tenant_overrides[tenant] = enabled
-    else:  # everyone
-        state.enabled = enabled
+@dataclass(frozen=True, slots=True)
+class EnvironmentChange:
+    """On/off for one environment. No tenants means everyone; otherwise only those tenants."""
+
+    enabled: bool
+    tenants: Sequence[str] = ()
+
+
+def _clone_flag(flag: Flag) -> Flag:
+    """Deep copy of a flag. Writes change the copy and save it, so readers never see a half-done change."""
+    return Flag(
+        key=flag.key,
+        environments={
+            env: EnvironmentState(state.enabled, dict(state.tenant_overrides))
+            for env, state in flag.environments.items()
+        },
+    )
+
+
+def _apply_change(state: EnvironmentState, change: EnvironmentChange) -> None:
+    """The main rule: no tenants -> set the value for everyone; tenants -> set an override for each."""
+    if change.tenants:
+        state.tenant_overrides.update(dict.fromkeys(change.tenants, change.enabled))
+    else:
+        state.enabled = change.enabled
 
 
 class FlagService:
-    def __init__(self, flags: FlagRepository, audit_log: AuditRepository) -> None:
-        self.flags = flags
-        self.audit_log = audit_log
+    def __init__(self, flags: FlagRepository, audit: AuditService) -> None:
+        self._flags = flags
+        self.audit = audit  # used by @audited
+        self.write_lock = threading.Lock()  # used by @audited
 
-    def list_flags(self, search: str | None, env: Environment | None, tenant_id: str | None):
-        flags = self.flags.list_all()
-        if search:
-            flags = [f for f in flags if search.lower() in f.key.lower()]
-        if env:  # build new objects, so the stored flags are not changed
-            flags = [Flag(f.key, {env: f.environments[env]}) for f in flags]
-        if tenant_id:  # only flags that have a setting for this tenant
-            flags = [
-                f for f in flags
-                if any(tenant_id in s.tenant_overrides for s in f.environments.values())
-            ]
-        return flags
+    # ---- reads -------------------------------------------------------------------------------
 
-    @audited("created")
-    def create_flag(self, *, actor: str, key: str, environments: dict[Environment, Status]):
-        if self.flags.get(key):  # keys must be unique
-            raise ConflictError(f"Flag '{key}' already exists")
-
-        flag = Flag(key, {env: EnvironmentState() for env in Environment})  # all off
-        for env, status in environments.items():
-            apply_status(flag.environments[env], status.enabled, status.tenants)
-
-        self.flags.save(flag)
-        return flag
-
-    @audited("updated")
-    def update_flag(
-        self, *, actor: str, key: str, env: Environment, enabled: bool, tenants: list[str]
-    ):
-        flag = self._get(key)
-        apply_status(flag.environments[env], enabled, tenants)
-        self.flags.save(flag)
-        return flag
-
-    @audited("removed tenant from")
-    def delete_override(self, *, actor: str, key: str, env: Environment, tenants: list[str]):
-        flag = self._get(key)
-        for tenant in tenants:
-            flag.environments[env].tenant_overrides.pop(tenant, None)
-        self.flags.save(flag)
-
-    @audited("deleted")
-    def delete_flag(self, *, actor: str, key: str):
-        self._get(key)
-        self.flags.delete(key)
-
-    def evaluate(self, key: str, env: Environment, tenant_id: str | None) -> bool:
-        state = self._get(key).environments[env]
-        # A tenant override wins over the environment-wide value, if one exists.
-        if tenant_id and tenant_id in state.tenant_overrides:
-            return state.tenant_overrides[tenant_id]
-        return state.enabled
-
-    def list_audit(self):
-        return self.audit_log.list_all()
-
-    def _get(self, key: str) -> Flag:
-        flag = self.flags.get(key)
-        if not flag:
+    def get_flag(self, key: str) -> Flag:
+        flag = self._flags.get(key)
+        if flag is None:
+            logger.warning("flag not found key=%s", key)
             raise NotFoundError(f"Flag '{key}' not found")
         return flag
+
+    def list_flags(
+        self, *, env: Environment | None = None, tenant_id: str | None = None
+    ) -> list[Flag]:
+        return self._flags.list(env=env, tenant_id=tenant_id)
+
+    def evaluate(self, key: str, env: Environment, tenant_id: str | None = None) -> bool:
+        """Is the flag on? Hot path: one dict lookup and one override lookup. No lock, no audit."""
+        enabled = self.get_flag(key).environments[env].evaluate(tenant_id)
+        # DEBUG, not INFO: this runs on every check from every service.
+        logger.debug("evaluated key=%s env=%s tenant=%s enabled=%s", key, env, tenant_id, enabled)
+        return enabled
+
+    # ---- writes (every one is @audited, which also holds the write lock) ----------------------
+
+    @audited(action=AuditAction.CREATED)
+    def create_flag(
+        self,
+        *,
+        actor: str,
+        key: str,
+        environments: Mapping[Environment, EnvironmentChange] | None = None,
+    ) -> Flag:
+        if self._flags.get(key) is not None:
+            logger.warning("create rejected, key exists key=%s", key)
+            raise ConflictError(f"Flag '{key}' already exists")
+
+        flag = Flag(key=key)  # every environment starts off
+        for env, change in (environments or {}).items():
+            _apply_change(flag.environments[env], change)
+        self._flags.save(flag)
+        logger.info("flag created key=%s", key)
+        return flag
+
+    @audited(
+        action=AuditAction.ENVIRONMENT_UPDATED,
+        details=lambda env, change: AuditDetails(
+            environment=env, tenants=change.tenants, enabled=change.enabled
+        ),
+    )
+    def set_environment(
+        self, *, actor: str, key: str, env: Environment, change: EnvironmentChange
+    ) -> Flag:
+        flag = _clone_flag(self.get_flag(key))
+        _apply_change(flag.environments[env], change)
+        self._flags.save(flag)
+        logger.info(
+            "environment updated key=%s env=%s enabled=%s tenants=%s",
+            key,
+            env,
+            change.enabled,
+            list(change.tenants) or "everyone",
+        )
+        return flag
+
+    @audited(
+        action=AuditAction.OVERRIDE_REMOVED,
+        details=lambda env, tenant_id: AuditDetails(environment=env, tenants=[tenant_id]),
+    )
+    def remove_override(self, *, actor: str, key: str, env: Environment, tenant_id: str) -> None:
+        flag = _clone_flag(self.get_flag(key))
+        if flag.environments[env].tenant_overrides.pop(tenant_id, None) is None:
+            logger.warning("override not found key=%s env=%s tenant=%s", key, env, tenant_id)
+            raise NotFoundError(f"Tenant '{tenant_id}' has no override for '{key}' in {env}")
+        self._flags.save(flag)
+        logger.info("override removed key=%s env=%s tenant=%s", key, env, tenant_id)
+
+    @audited(action=AuditAction.DELETED)
+    def delete_flag(self, *, actor: str, key: str) -> None:
+        self.get_flag(key)  # raises NotFoundError if it does not exist
+        self._flags.delete(key)
+        logger.info("flag deleted key=%s", key)

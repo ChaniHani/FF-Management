@@ -1,81 +1,69 @@
 # Assumptions and design decisions
 
-## Assumptions (MVP)
+## Assumptions
 
-- **Users are not authenticated.** The `X-User-Name` header is trusted and only labels the audit log. Real login (e.g. OAuth/SSO) comes later.
-- **Small data set.** Tens to hundreds of flags, not millions, so simple reads and writes are enough.
-- **One backend process.** Storage is in one process's memory.
-- **Three environments.** `dev`, `staging`, `prod` are fixed in code.
-- **Tenant IDs are plain strings** of letters, digits, `-` and `_`.
-- **Flags are small.** No rollout percentages, targeting rules or schedules yet.
+- There are tens to hundreds of flags, not millions.
+- One backend process runs at a time.
+- The environments are fixed: `dev`, `staging` and `prod`. A new flag is off unless you turn it on.
+- Tenant IDs come from the calling service. The app checks their format, not whether the tenant exists.
+- Flags are only on or off. There are no percentage rollouts or schedules.
 
-## Decision: data is kept in memory
+## Decisions
 
-**Why:** it's the fastest way to get the whole flow working. There's nothing to install, no schema to design, and tests run without a database.
+### In-memory storage, no database
 
-**Cost:** all data is lost on restart, and it can't be shared between processes.
+- **Why:** nothing to install, and the whole flow works end to end.
+- **Trade-off:** data is lost on restart and can't be shared between processes.
+- The services depend only on the repository interfaces, so adding a database means new repository classes, not new rules.
 
-**How we keep the option open:** the services use the `FlagRepository` and `AuditRepository` interfaces only. Swapping storage means writing a new class with the same methods and changing one line in `api/dependencies.py`.
+### No authentication or permissions
 
-## Production choice: PostgreSQL
+- **Why:** out of scope for the MVP.
+- **Trade-off:** anyone who can reach the API can change any flag, including in `prod`. `X-User-Name` is trusted as sent and is used only as a label in the audit log.
+- The confirmations in the dashboard prevent mistakes. They are not security.
 
-In a real deployment, we would store flags and the audit log in PostgreSQL.
+### Concurrency: one lock for changes, none for evaluation
 
-Why PostgreSQL:
-- **Data survives restarts**, and several backend instances can share it.
-- **Changes can be made safely at the same time.** Two people editing the same flag, or two creates with the same key, are handled by the database (a unique constraint on `key`, and row locks for updates).
-- **Audit history is reliable.** It can be queried by user, flag, or date, and it's easy to keep long-term.
-- **Familiar and well supported.** Easy to back up, monitor, and host.
+FastAPI runs the routes in parallel threads.
 
-Sketch of tables:
+- **Changes run one at a time.** Two creates with the same key can't both succeed, and no update is lost.
+- **A change edits a copy and then replaces the flag.** Evaluation sees the old flag or the new one, never a mix, so it needs no lock.
+- **Trade-off:** the lock works inside one process only. With several processes, the database would do this with transactions.
 
-```
-flags(key PRIMARY KEY)
-environment_states(flag_key, env, enabled, PRIMARY KEY(flag_key, env))
-tenant_overrides(flag_key, env, tenant_id, enabled, PRIMARY KEY(flag_key, env, tenant_id))
-audit_entries(id, actor, action, flag_key, env, tenants, details, created_at)
-```
+### Audit and logs are separate
 
-## Possible alternative: Redis
+| | Audit log | Application logs |
+| --- | --- | --- |
+| For | Users: who changed what | Developers: what the server is doing |
+| Where | `GET /audit` and the dashboard | The server's terminal |
+| User name | Yes | No, because it is personal data |
+| Evaluations | No | Only at `DEBUG` |
 
-Redis is very fast and suits reading flags often, which is the typical load for flag checks. It's a good **read cache** in front of PostgreSQL, but a weaker choice as the only store, because data durability and querying are less strong.
+- The change and its audit entry are written under the same lock, so the audit log is in the same order as the changes.
+- **Trade-off:** the audit log is also in memory, and keeps only the newest 1000 entries.
 
-## Authorization: AWS Verified Permissions (Cedar)
+### No cache for evaluation
 
-The MVP has no real permissions, so anyone can change any flag. In production, we would use **AWS Verified Permissions (AVP)**, a managed policy service that uses the Cedar language.
+- **Why:** the data is already in memory, and turning a flag off takes effect on the next call.
+- **Trade-off:** every check is an HTTP call, so the calling service needs a default value for when this service is down.
 
-Why AVP:
-- **Permissions live in policies, not in code.** Changing who can do what doesn't need a code change or a deploy.
-- **Per-user and per-role rules**, e.g. "developers can change `dev` and `staging`, only admins can change `prod`", or "only the on-call team can change flags for tenant X".
-- **Decisions are checked the same way everywhere.** Every API call asks AVP "can this user do this action on this flag and environment?" before the service runs.
-- **Auditable.** Policy changes are versioned and can be reviewed.
+### Evaluation returns only `true` or `false`
 
-How it would fit the code:
-- Authentication (e.g. SSO/OIDC) identifies the user. The `X-User-Name` header is replaced by a verified token.
-- A small authorization check runs in the API layer, before calling the service. The services and domain stay unchanged.
-- Actions to check: `create`, `update`, `delete`, `evaluate`, `view_audit`. Resources: the flag, with its environment and tenant as context.
+- **Why:** the simplest answer for a caller to use.
+- **Trade-off:** extra fields, such as a reason, would need a new endpoint.
 
-Example policy (Cedar, simplified):
+### A tenant's setting wins over the value for everyone
 
-```
-permit (
-  principal in Group::"developers",
-  action == Action::"update",
-  resource
-) when { context.env in ["dev", "staging"] };
+- **Why:** you can turn a flag on or off for one customer.
+- **Trade-off:** changing the value for everyone does not change those tenants. The dashboard shows them next to the switch.
 
-permit (
-  principal in Group::"admins",
-  action,
-  resource
-);
-```
+### Search in the browser, other filters in the API
 
-Note: `evaluate` is called by other services, not people. Those services would use their own identity (e.g. a service role or API key) and their own allowed actions.
+- **Why:** the list is small, so searching the loaded flags is instant.
+- **Trade-off:** with thousands of flags, search and paging should move to the API.
 
-## Other things to add in production
+## In production
 
-- Authentication (e.g. SSO/OIDC) and the authorization rules above.
-- Caching or a short-lived cache for `evaluate`, since services call it often.
-- Environments and their names stored in config rather than in code.
-- Running several backend instances behind a load balancer (possible once storage is shared).
+- **PostgreSQL** for flags and the audit log: data survives restarts, and several backend instances can share it.
+- **Login (SSO) and permissions**, for example with AWS Verified Permissions: developers can change `dev` and `staging`, and only admins can change `prod`. Services would use their own identity.
+- **A short cache or a client library** for evaluation, once the data is in a database. Changes would then take a few seconds to arrive.
